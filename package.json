@@ -1,0 +1,16 @@
+{
+  "name": "wenxin-pages-publisher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "方案B：Trilium 后端代码笔记抓取 /share/ 站点并推送至 GitHub Pages",
+  "type": "commonjs",
+  "scripts": {
+    "test": "node local/test.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "dependencies": {
+    "ejs": "^6.0.1"
+  }
+}

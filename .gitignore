@@ -1,0 +1,12 @@
+# 本地构建产物（测试用 / 预览用）
+local/dist/
+local/dist-preview/
+
+# 本地工作数据：Agent 项目记忆、备份、诊断日志等（不进仓库）
+.workbuddy/
+
+# 仅本地交叉验证 ejs 用，不随项目发布
+node_modules/
+
+# 配置里含密钥，切勿提交
+config.js

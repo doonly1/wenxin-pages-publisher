@@ -1,0 +1,263 @@
+/* wenxin-page-archive.css - 分类/归档页样式：分类卡片网格 */
+.archive-wrapper {
+  max-width: var(--width-content);
+  padding-top: var(--space-2);
+}
+
+.archive-header {
+  margin-bottom: var(--space-12);
+}
+
+.taxonomy-cloud {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-12);
+}
+
+.taxonomy-tag {
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--color-border-subtle);
+  padding: var(--space-2) var(--space-4);
+  border-radius: 2px;
+  letter-spacing: var(--tracking-wide);
+  transition: color var(--duration-fast), border-color var(--duration-fast);
+  background: none;
+  cursor: pointer;
+  line-height: inherit;
+}
+
+.taxonomy-tag:hover,
+.taxonomy-tag.active {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+}
+.taxonomy-tag:active {
+  color: var(--color-accent);
+  border-color: var(--color-accent);
+  opacity: 0.7;
+}
+
+.divider {
+  border: none;
+  border-top: 1px solid var(--color-border-subtle);
+  margin: var(--space-8) 0;
+}
+
+/* Base post list styles shared with homepage */
+
+.post-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.post-item {
+  display: block;
+  padding: var(--space-6) 0 var(--space-6) var(--space-10);
+  position: relative;
+  opacity: 0;
+  transform: translateY(12px);
+  animation: fadeUpStagger 0.5s var(--ease-out) forwards;
+}
+
+.post-link {
+  display: block;
+}
+
+.post-meta {
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  color: var(--color-text-secondary);
+  margin-bottom: var(--space-2);
+  display: block;
+  letter-spacing: var(--tracking-wide);
+}
+
+.post-title {
+  font-family: var(--font-body);
+  font-size: var(--text-xl);
+  color: var(--color-text-primary);
+  line-height: var(--leading-snug);
+  transition: color var(--duration-fast);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.post-link:hover .post-title {
+  color: var(--color-accent);
+}
+
+/* Override homepage timeline styles — archive list has no timeline rail */
+
+.archive-wrapper .post-list {
+  border-left: none;
+}
+
+.archive-wrapper .post-item {
+  padding-left: 0;
+  padding-bottom: var(--space-5);
+}
+
+.archive-wrapper .post-item::before {
+  display: none;
+}
+
+/* Stagger delays reference shared variables from variables.css */
+
+.post-item:nth-child(1) { animation-delay: var(--stagger-1); }
+.post-item:nth-child(2) { animation-delay: var(--stagger-2); }
+.post-item:nth-child(3) { animation-delay: var(--stagger-3); }
+.post-item:nth-child(4) { animation-delay: var(--stagger-4); }
+.post-item:nth-child(5) { animation-delay: var(--stagger-5); }
+.post-item:nth-child(6) { animation-delay: var(--stagger-6); }
+.post-item:nth-child(7) { animation-delay: var(--stagger-7); }
+.post-item:nth-child(8) { animation-delay: var(--stagger-8); }
+
+@media (max-width: 639px) {
+  .archive-header { margin-bottom: var(--space-8); }
+  .taxonomy-cloud { margin-bottom: var(--space-6); }
+  .post-item { padding: var(--space-4) 0 var(--space-4) var(--space-6); }
+  .post-meta { font-size: var(--text-xs); }
+}
+
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--space-24);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--color-border-subtle);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  letter-spacing: var(--tracking-wide);
+}
+
+.pagination-link {
+  color: var(--color-text-secondary);
+  margin-bottom: var(--space-2);
+  transition: color var(--duration-fast);
+  text-decoration: none;
+}
+
+.pagination-link:hover {
+  color: var(--color-accent);
+}
+
+.pagination-prev {
+  margin-right: auto;
+}
+
+.pagination-next {
+  margin-left: auto;
+}
+
+.pagination-pages {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.pagination-number {
+  color: var(--color-text-secondary);
+  margin-bottom: var(--space-2);
+  text-decoration: none;
+  transition: color var(--duration-fast);
+  min-width: 2ch;
+  text-align: center;
+}
+
+.pagination-number:hover {
+  color: var(--color-accent);
+}
+
+.pagination-current {
+  color: var(--color-accent);
+  font-weight: 500;
+}
+
+.pagination-ellipsis {
+  color: var(--color-text-tertiary);
+  padding: 0 var(--space-1);
+  user-select: none;
+}
+
+@media (max-width: 639px) {
+  .pagination {
+    margin-top: var(--space-12);
+    font-size: var(--text-xs);
+  }
+}
+
+.search-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  margin-top: var(--space-4);
+  /* 搜索框整块刻意「无面」：不设底色、不描边、无投影，只有输入框自带 1px 描边；
+     结果行悬停也仅靠文字变色。别当成漏写而补回底色（作者定调 2026-09-20） */
+  background: none;
+  border: none;
+  padding: var(--space-2);
+  z-index: 100;
+}
+.search-input {
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border-subtle);
+  border-radius: 4px;
+  font-size: var(--text-sm);
+  font-family: var(--font-ui);
+  background: none;
+  color: var(--color-text-primary);
+  outline: none;
+  box-sizing: border-box;
+}
+.search-input:focus { border-color: var(--color-accent); }
+.search-results {
+  list-style: none;
+  margin: var(--space-2) 0 0;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.search-result-item a {
+  display: block;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  font-family: var(--font-ui);
+  color: var(--color-text-secondary);
+  text-decoration: none;
+}
+.search-result-item a:hover {
+  color: var(--color-accent);
+}
+.search-empty {
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--color-text-muted);
+}
+.sidebar-footer { position: relative; }
+.search-toggle { border: none; background: none; cursor: pointer; padding: 0; }
+.site-nav a:not([href]) { cursor: default; }
+
+/* ── 标签云篇数角标 ────────────────────────────────────────────────────
+ * 标签云本身保持统一样式（不按篇数缩放字号）；仅在每个标签右上角标出
+ * 该标签收录的文章数。筛选逻辑与 .active 状态不变。
+ * ─────────────────────────────────────────────────────────────────── */
+.taxonomy-count {
+  margin-left: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.68em;
+  color: var(--color-text-muted);
+  vertical-align: super;
+  font-variant-numeric: tabular-nums;
+}
+.taxonomy-tag:hover .taxonomy-count,
+.taxonomy-tag.active .taxonomy-count { color: var(--color-accent); }

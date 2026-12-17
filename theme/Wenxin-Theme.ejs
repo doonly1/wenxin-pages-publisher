@@ -1,0 +1,943 @@
+<%
+// === 公共代码：RSS 和 HTML 分支共用 ===
+const allChildren = subRoot.note.getVisibleChildNotes();
+
+// 站点结构笔记的判定：**标签优先，标题兜底**。
+// 用 #isHome / #isCategory / #isAbout（与已有的 #isRSS 一致）标记页面角色，
+// 这样重命名笔记不会静默改变页面类型（旧版靠 title === '首页' 匹配，改标题即变空白页）。
+const isHomeNote = (n) => n.hasLabel("isHome") || n.title === '首页';
+const isCategoryNote = (n) => n.hasLabel("isCategory") || n.title === '分类';
+const isAboutNote = (n) => n.hasLabel("isAbout") || n.title === '关于';
+const isNavNote = (n) => isHomeNote(n) || isCategoryNote(n) || isAboutNote(n);
+
+const homeNote = allChildren.find(isHomeNote);
+const categoryNote = allChildren.find(isCategoryNote);
+const aboutNote = allChildren.find(isAboutNote);
+// 导航固定为 首页 → 分类 → 关于（发布站要求固定顺序，不随 Trilium 树分支顺序变化），
+// 不含子笔记与代码容器。上游按树顺序，发布器改成显式顺序 —— 这是本地补丁之一。
+const navItems = [homeNote, categoryNote, aboutNote].filter(Boolean);
+const homeUrl = homeNote ? './' + homeNote.shareId : './';
+const categoryUrl = categoryNote ? './' + categoryNote.shareId : './';
+
+// ── 站点绝对基址（RSS / OG 共用）────────────────────────────────────────
+// 优先级：发布器注入的 siteBase（publisher.js 由 PAGES_BASE / CUSTOM_DOMAIN 传入，
+// 保证一定有绝对地址）→ 根笔记 #RSSLink 的目录部分（上游做法，兼容 Trilium 分享）。
+// 两者都没有时退回 ./（相对），此时 OG 卡片字段不可用、RSS 链接也不再是绝对地址。
+function resolveSiteBase() {
+    if (typeof siteBase === "string" && siteBase) return siteBase.replace(/\/+$/, "/");
+    const link = String(subRoot.note.getLabelValue("RSSLink") || "").trim();
+    const m = link.match(/^https?:\/\/[^\/]+/i);
+    if (!m) return "./";
+    const p = link.slice(m[0].length).replace(/[?#].*$/, "");
+    return m[0] + (p.lastIndexOf("/") > 0 ? p.slice(0, p.lastIndexOf("/") + 1) : "/");
+}
+
+function collectAllArticles(startNote, seen) {
+    seen = seen || new Set();
+    const result = [];
+    const children = startNote.getVisibleChildNotes();
+    for (const child of children) {
+        if (child.hasLabel("shareHiddenFromTree")) continue;
+        if (child.hasLabel("date") && !seen.has(child.noteId)) {
+            result.push(child);
+            seen.add(child.noteId);
+        }
+        result.push.apply(result, collectAllArticles(child, seen));
+    }
+    return result;
+}
+// ── 一次遍历，同时得到三样东西 ──────────────────────────────────────────
+//   ① allArticles        全站文章（搜索索引 / RSS / 相关阅读）
+//   ② sectionArticlesOf  顶层分组 → 该分组内的文章（首页列表 / 分类页 / 上下篇）
+//   ③ sectionOfArticle   文章 → 它所属的顶层分组（上下篇用来定位）
+// 合并成一次遍历后，任何页面都只需走一遍分享树；旧版首页/分类页/文章页各要多走
+// 一到两遍（文章页最重：全站 + 找分组 + 取分组文章 = 三遍）。
+const allArticles = [];
+const sectionArticlesOf = new Map();
+const sectionOfArticle = new Map();
+(function indexShareTree() {
+    const seenGlobally = new Set();
+    for (const top of allChildren) {
+        if (top.hasLabel("shareHiddenFromTree")) continue;
+        const list = [];
+        const seenHere = new Set();
+        (function walk(parent) {
+            for (const child of parent.getVisibleChildNotes()) {
+                if (child.hasLabel("shareHiddenFromTree")) continue;
+                if (child.hasLabel("date")) {
+                    if (!seenHere.has(child.noteId)) { seenHere.add(child.noteId); list.push(child); }
+                    if (!sectionOfArticle.has(child.noteId)) sectionOfArticle.set(child.noteId, top);
+                    if (!seenGlobally.has(child.noteId)) { seenGlobally.add(child.noteId); allArticles.push(child); }
+                }
+                walk(child);
+            }
+        })(top);
+        sectionArticlesOf.set(top.noteId, list);
+    }
+})();
+allArticles.sort((a, b) => {
+    const da = a.getLabelValue("date") || "";
+    const db = b.getLabelValue("date") || "";
+    return db.localeCompare(da);
+});
+// 取某笔记子树下的文章：优先用遍历时建好的索引；索引里没有（例如页面角色被
+// 标到了非顶层笔记上）再现场收集一次，保证行为不失真。
+function articlesUnder(startNote) {
+    return sectionArticlesOf.get(startNote.noteId) || collectAllArticles(startNote);
+}
+
+// 收集某个笔记整棵子树的 noteId（不含自身）。用于「关于」容器：
+// 其下的子孙笔记默认与关于页渲染方式一致，避免落进空白页。
+function collectSubtreeIds(startNote, out) {
+    out = out || new Set();
+    for (const child of startNote.getVisibleChildNotes()) {
+        if (child.hasLabel("shareHiddenFromTree")) continue;
+        if (out.has(child.noteId)) continue;
+        out.add(child.noteId);
+        collectSubtreeIds(child, out);
+    }
+    return out;
+}
+// 「关于」子树判定改为**惰性**：只有当一篇笔记不属于 post/home/category 时才需要它，
+// 其它页面（含 RSS）不再为此多遍历一遍「关于」子树。
+let _aboutSubtreeIds = null;
+function isUnderAbout(noteId) {
+    if (_aboutSubtreeIds === null) {
+        _aboutSubtreeIds = aboutNote ? collectSubtreeIds(aboutNote) : new Set();
+    }
+    return _aboutSubtreeIds.has(noteId);
+}
+-%>
+<% if (note.title === "RSS" || note.hasLabel("isRSS")) {
+    const rssSiteName = subRoot.note.getLabelValue("siteName") || subRoot.note.title;
+    const rssDescription = subRoot.note.getLabelValue("siteDescription") || rssSiteName;
+    // 署名：与文章页的规则保持一致 —— 文章 #author 优先，站点 #bloggerName 兜底。
+    const rssAuthorName = subRoot.note.getLabelValue("bloggerName") || rssSiteName;
+    // 邮箱默认不发（RSS 2.0 里 author / managingEditor 规定就是「邮箱 (署名)」，
+    // 但这等于把邮箱交给爬虫）。想跟参考站那样带上，就在根笔记加 #authorEmail=i@example.com
+    const _mailHit = String(subRoot.note.getLabelValue("authorEmail") || "").match(/[^\s<>()@]+@[^\s<>()@]+\.[^\s<>()@]+/);
+    const rssAuthorEmail = _mailHit ? _mailHit[0] : "";
+    const rssAuthorFull = rssAuthorEmail ? rssAuthorEmail + " (" + rssAuthorName + ")" : rssAuthorName;
+    // 时区：#date 存的是「墙上时间」（Trilium datetime 标签形如 2026-07-30T10:00，不带时区），
+    // 所以必须显式声明偏移，否则阅读器只能按自己的时区去猜。默认东八区，可用 #rssTimezone
+    // 覆盖（接受 +0800 / +08:00 / UTC / Z 等写法）。
+    let rssTZ = "+0800";
+    (function () {
+        const raw = String(subRoot.note.getLabelValue("rssTimezone") || "").trim();
+        if (!raw) return;
+        if (/^(Z|UTC|GMT)$/i.test(raw)) { rssTZ = "+0000"; return; }
+        const m = raw.match(/^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$/i);
+        if (m) rssTZ = m[1] + ("0" + m[2]).slice(-2) + (m[3] || "00");
+    })();
+    // 发布器（GitHub Pages）与 Trilium 分享的路径模型不同：
+    //   · feed 落在站点根的 /rss.xml（不生成 /rss/ 页面页）；
+    //   · 首页既是 /index.html 也是 /home/，channel 的 link 取站点根最稳。
+    const _rssLink = String(subRoot.note.getLabelValue("RSSLink") || "").trim();
+    const rssBase = resolveSiteBase();
+    const rssHomeUrl = rssBase;
+    const _DAY = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+    const _MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+    function _p2(n) { return n < 10 ? "0" + n : "" + n; }
+    // 绝对时刻 → 指定偏移的 RFC822：先把时刻平移到目标时区，再读它的 UTC 字段
+    function rfc822FromDate(d, tz) {
+        const off = (tz.charAt(0) === "-" ? -1 : 1) * (parseInt(tz.substr(1, 2), 10) * 60 + parseInt(tz.substr(3, 2), 10));
+        const t = new Date(d.getTime() + off * 60000);
+        return _DAY[t.getUTCDay()] + ", " + _p2(t.getUTCDate()) + " " + _MON[t.getUTCMonth()] + " " + t.getUTCFullYear() +
+            " " + _p2(t.getUTCHours()) + ":" + _p2(t.getUTCMinutes()) + ":" + _p2(t.getUTCSeconds()) + " " + tz;
+    }
+    // ⚠️ 旧实现走「new Date(值) + getUTC*」：同一篇笔记在 UTC 服务器上输出 10:00 GMT、
+    // 在东八区服务器上输出 02:00 GMT，两个都不是它真实的时刻（差 8 小时且随服务器漂移）。
+    // 现在按字面取年月日时分秒（与服务器时区无关），getUTC* 只用来算星期几。
+    function dateRFC822(dateStr) {
+        if (!dateStr) return "";
+        const s = String(dateStr).trim();
+        const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?\s*(Z|[+-]\d{2}:?\d{2})?$/);
+        if (m) {
+            const y = +m[1], mo = +m[2], d = +m[3];
+            const hh = m[4] ? +m[4] : 0, mi = m[5] ? +m[5] : 0, ss = m[6] ? +m[6] : 0;
+            if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+                // 值里自带偏移 → 是绝对时刻，交给 Date 解析后换算；否则原样输出墙上时间 + 站点偏移
+                if (m[7]) { const dAbs = new Date(s); return isNaN(dAbs.getTime()) ? "" : rfc822FromDate(dAbs, rssTZ); }
+                return _DAY[new Date(Date.UTC(y, mo - 1, d)).getUTCDay()] + ", " + _p2(d) + " " + _MON[mo - 1] + " " + y +
+                    " " + _p2(hh) + ":" + _p2(mi) + ":" + _p2(ss) + " " + rssTZ;
+            }
+        }
+        const dFallback = new Date(s);
+        return isNaN(dFallback.getTime()) ? "" : rfc822FromDate(dFallback, rssTZ);
+    }
+    // <description> 只放纯文本：有 #summary 就用它，没有就取正文开头 120 字。截 HTML 容易切在
+    // 标签中间，所以先剥标签、解实体再截断（参考站 Hugo 这里放的是自动摘要）。
+    function plainExcerpt(n, max) {
+        let t = "";
+        try { t = String(n.getContent() || ""); } catch (e) { t = ""; }
+        t = t.replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+             .replace(/<!--[\s\S]*?-->/g, " ")
+             .replace(/<(?:br|\/p|\/div|\/li|\/h[1-6]|\/blockquote|\/tr)[^>]*>/gi, " ")
+             .replace(/<[^>]+>/g, "")
+             .replace(/&nbsp;/gi, " ")
+             .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#0?39;|&apos;/gi, "'")
+             .replace(/&#(\d+);/g, function (_, code) { return String.fromCharCode(+code); })
+             .replace(/&amp;/gi, "&")
+             .replace(/\s+/g, " ")
+             .trim();
+        if (t.length > max) t = t.slice(0, max).replace(/[\s,，。、.;；:：!！?？]+$/, "") + "…";
+        return t;
+    }
+    // ⚠️ EJS 默认会给输出标签做 HTML 转义，所以下方文本节点一律「escapeXml + 原样输出标签」只转义一次；
+    // 若写成「escapeXml 再套默认输出标签」就会转义两次（& 变成 &amp;amp;），订阅端会显示成 &amp;。
+    function escapeXml(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
+    var rssArticles = allArticles.slice(0, 50);
+    // atom:link self：发布器的 feed 就是 #RSSLink 指向的那个地址（如
+    // https://photonsea.cn/rss.xml）；没配 #RSSLink 时退回「基址 + RSS 笔记别名」。
+    var rssUrl = /^https?:\/\//i.test(_rssLink) ? _rssLink.replace(/[?#].*$/, "") : (rssBase + note.shareId);
+    // lastBuildDate 用最新的文章时间（本站是动态生成 feed，用「现在」会每次都不一样）
+    var rssLastBuild = rssArticles.length ? dateRFC822(rssArticles[0].getLabelValue("date")) : "";
+_%>
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/">
+<channel>
+<title><%- escapeXml(rssSiteName) %></title>
+<link><%= rssHomeUrl %></link>
+<description><%- escapeXml(rssDescription) %></description>
+<generator>Trilium Notes · Wenxin Share Theme</generator>
+<language>zh-CN</language>
+<ttl>10080</ttl>
+<% if (rssAuthorEmail) { %><managingEditor><%- escapeXml(rssAuthorFull) %></managingEditor>
+<% } %><% if (rssLastBuild) { %><lastBuildDate><%= rssLastBuild %></lastBuildDate>
+<% } %><atom:link href="<%= rssUrl %>" rel="self" type="application/rss+xml"/>
+<% for (var _ri = 0; _ri < rssArticles.length; _ri++) {
+    var a = rssArticles[_ri];
+    var aUrl = rssBase + a.shareId;
+    var aDate = a.getLabelValue("date") || "";
+    var aPub = dateRFC822(aDate);
+    var aSummary = a.getLabelValue("summary") || plainExcerpt(a, 120) || a.title;
+    var aAuthorName = a.getLabelValue("author") || rssAuthorName;
+    var aAuthorFull = rssAuthorEmail ? rssAuthorEmail + " (" + aAuthorName + ")" : aAuthorName;
+    var aTags = a.getLabels("tag");
+    var aContent = "";
+    try { aContent = a.getContent(); } catch(e) {}
+_%>
+<item>
+<title><%- escapeXml(a.title) %></title>
+<link><%= aUrl %></link>
+<% if (aPub) { %><pubDate><%= aPub %></pubDate>
+<% }
+   // RSS 2.0 规定 <author> 的值必须是「邮箱 (署名)」，塞纯名字会被 W3C 校验器判为
+   // Invalid email address。所以没配 #authorEmail 时干脆不发 <author>，署名只走 <dc:creator>。
+   if (rssAuthorEmail) { %><author><%- escapeXml(aAuthorFull) %></author>
+<% } %><dc:creator><%- escapeXml(aAuthorName) %></dc:creator>
+<guid isPermaLink="true"><%= aUrl %></guid>
+<% for (var _ti = 0; _ti < aTags.length; _ti++) { %><category><%- escapeXml(aTags[_ti].value) %></category>
+<% } %><description><%- escapeXml(aSummary) %></description>
+<% if (aContent) {
+    // ⚠️ 正文必须原样输出：CDATA 内部实体不会被还原，若走默认转义输出标签，订阅端看到的是一堆 &lt;p&gt; 源码；
+    //    另把正文里可能出现的 ]]> 拆成两段 CDATA，避免提前闭合。
+%>
+<content:encoded><![CDATA[<%- String(aContent).replace(/]]>/g, ']]]]><![CDATA[>') %>]]></content:encoded>
+<% } %>
+</item>
+<% } %>
+</channel>
+</rss>
+<% } else { %>
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta name="referrer" content="no-referrer">
+    <% const _siteTitle = subRoot.note.getLabelValue("siteName") || subRoot.note.title; %>
+    <title><%= note.title === '首页' ? _siteTitle : note.title + " - " + _siteTitle %></title>
+
+    <meta name="description" content="<%= note.getLabelValue("summary") || subRoot.note.getLabelValue("siteDescription") || subRoot.note.getLabelValue("shareDescription") || "" %>">
+    <% const _siteKeywords = subRoot.note.getLabelValue("siteKeywords"); if (_siteKeywords) { %>
+    <meta name="keywords" content="<%= _siteKeywords %>">
+    <% } %>
+
+    <%
+    // ── 页面类型判定：单一来源 ────────────────────────────────────────────
+    // 按优先级从上到下，先命中先定。pageType 同时驱动 <body class> 与 main 内的
+    // 渲染分支，两处不再各写一份判定（旧版写两遍，一旦不同步就渲染出空白页）。
+    //   post / home / category / about / default
+    const isPost = note.hasLabel('date');
+    const isHome = isHomeNote(note);
+    const isCategory = isCategoryNote(note);
+    const isAbout = isAboutNote(note);
+    // 「关于」子树判定只有在 post/home/category 都不命中时才可能用到，故惰性求值
+    const isAboutTree = isAbout || (!isPost && !isHome && !isCategory && isUnderAbout(note.noteId));
+
+    let pageType = 'default';
+    if (isPost) pageType = 'post';
+    else if (isHome) pageType = 'home';
+    else if (isCategory) pageType = 'category';
+    else if (isAboutTree) pageType = 'about';
+    const _bodyClass = 'page-' + pageType;
+
+    // SEO: Open Graph + Twitter Card
+    const _ogTitle = isHome ? _siteTitle : note.title + " - " + _siteTitle;
+    const _ogDesc = note.getLabelValue("summary") || subRoot.note.getLabelValue("siteDescription") || subRoot.note.getLabelValue("shareDescription") || "";
+    const _ogType = isPost ? 'article' : 'website';
+
+    // ── 绝对地址基址 ──────────────────────────────────────────────────────
+    // og:url / og:image 按协议必须写成**绝对 URL**：抓取方（微信、QQ、Twitter、
+    // Telegram…）拿到的是孤立的一段 HTML，没有 document.baseURI，相对路径
+    // './aXQM54N4U5kn' 一律解析失败 → 卡片退化成「标题 + 裸链接」。
+    // 基址推导与 RSS 段同源（见 resolveSiteBase）：发布器注入的 siteBase 优先，
+    // 其次根笔记 #RSSLink 的目录部分；都没配才退回相对路径。
+    const _siteBase = resolveSiteBase();
+
+    // 图片 URL 归一：站内相对图（如 #cover 填 favicon.svg）补成绝对地址，
+    // 已经是 http(s)/协议相对的不动。data: URI 直接丢弃 —— 长度上限约 8KB，
+    // 塞进 <meta content> 只会撑坏卡片且抓取方普遍不认。
+    function absImg(u) {
+        u = String(u || "").trim();
+        if (!u || /^data:/i.test(u)) return "";
+        if (/^https?:\/\//i.test(u) || u.startsWith("//")) return u;
+        return _siteBase + u.replace(/^\.?\//, "");
+    }
+    // 文章没配封面时退而求其次找正文第一张图 —— 绝大多数抓取方（含微信）
+    // 本来就只会读 og:image，正文图不写进 og 就等于没有图。
+    function firstContentImage() {
+        const c = String((typeof content !== "undefined" && content) || "");
+        const m = c.match(/<img[^>]+src\s*=\s*["']([^"']+)["']/i);
+        return m ? m[1] : "";
+    }
+    // 优先级：文章 #cover > 正文首图 > 站点 #siteImage
+    const _ogImage = absImg(
+        note.getLabelValue("cover") ||
+        firstContentImage() ||
+        subRoot.note.getLabelValue("siteImage") || ""
+    );
+    const _ogUrl = _siteBase === "./" ? "./" + note.shareId : _siteBase + note.shareId;
+
+    // Favicon
+    const _faviconRels = subRoot.note.getRelations("shareFavicon");
+    const _faviconId = _faviconRels.length > 0 ? _faviconRels[0].value : "";
+
+    // Prism 代码高亮
+    const _prismCssRels = subRoot.note.getRelations("prismCSS");
+    const _prismJsRels = subRoot.note.getRelations("prismJS");
+
+    // MathJax 数学公式
+    const _mathjaxRels = subRoot.note.getRelations("mathjax");
+
+    // Twikoo 评论
+    const _enableTwikoo = subRoot.note.getLabelValue("enableTwikoo") === "true";
+    const _envId = subRoot.note.getLabelValue("envId") || "";
+    const _twikooRels = subRoot.note.getRelations("twikoo");
+    // 单篇文章可覆盖：showComments=true/false，未设置则沿用站点级
+    const _articleShowComments = note.getLabelValue("showComments");
+    const _showComments = _articleShowComments === "true" ? true : (_articleShowComments === "false" ? false : _enableTwikoo);
+
+    // 结构化社交链接
+    const _socialLinks = [
+        { key: "githubLink", label: "GitHub", icon: "ph-github-logo" },
+        { key: "mailLink", label: "Email", icon: "ph-envelope-simple", prefix: "mailto:" },
+        { key: "RSSLink", label: "RSS", icon: "ph-rss-simple" },
+        { key: "zhihuLink", label: "知乎", icon: "ph-link" },
+        { key: "bilibiliLink", label: "哔哩哔哩", icon: "ph-play-circle" },
+        { key: "telegramLink", label: "Telegram", icon: "ph-telegram-logo" },
+    ].filter(s => {
+        const v = subRoot.note.getLabelValue(s.key);
+        return v && v.trim();
+    }).map(s => {
+        const v = subRoot.note.getLabelValue(s.key);
+        return { ...s, url: s.prefix ? s.prefix + v : v };
+    });
+
+    // 备案信息
+    const _record = subRoot.note.getLabelValue("record") || "";
+    const _recordLink = subRoot.note.getLabelValue("recordLink") || "";
+    const _securityRecord = subRoot.note.getLabelValue("securityRecord") || "";
+    const _securityRecordLink = subRoot.note.getLabelValue("securityRecordLink") || "";
+
+    // 公告
+    const _announcement = subRoot.note.getLabelValue("announcement") || "";
+
+    // 博主信息
+    const _bloggerName = subRoot.note.getLabelValue("bloggerName") || "";
+    const _blogStartTime = subRoot.note.getLabelValue("blogStartTime") || "";
+    const _mottoRaw = subRoot.note.getLabelValue("motto") || subRoot.note.getLabelValue("siteDescription") || "";
+    const _mottoHtml = _mottoRaw.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/&lt;br\s*\/?&gt;/gi, '<br>');
+    %>
+
+    <% if (_faviconId) { %>
+    <link rel="icon" href="api/notes/<%= _faviconId %>/download" sizes="any">
+    <% } %>
+
+    <!-- Open Graph -->
+    <meta property="og:title" content="<%= _ogTitle %>">
+    <meta property="og:description" content="<%= _ogDesc %>">
+    <meta property="og:type" content="<%= _ogType %>">
+    <meta property="og:url" content="<%= _ogUrl %>">
+    <meta property="og:site_name" content="<%= subRoot.note.getLabelValue("siteName") || subRoot.note.title %>">
+    <% if (_ogImage) { %>
+    <meta property="og:image" content="<%= _ogImage %>">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <% } %>
+    <% if (isPost && note.hasLabel('date')) { %>
+    <meta property="article:published_time" content="<%= note.getLabelValue('date') %>">
+    <% } %>
+    <% if (note.hasLabel('author')) { %>
+    <meta property="article:author" content="<%= note.getLabelValue('author') %>">
+    <% } %>
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary<%= _ogImage ? '_large_image' : '' %>">
+    <meta name="twitter:title" content="<%= _ogTitle %>">
+    <meta name="twitter:description" content="<%= _ogDesc %>">
+    <% if (_ogImage) { %>
+    <meta name="twitter:image" content="<%= _ogImage %>">
+    <% } %>
+
+    <% for (const rel of subRoot.note.getRelations("shareCss")) { %>
+    <link href="api/notes/<%= rel.value %>/download" rel="stylesheet">
+    <% } %>
+
+    <% for (const rel of subRoot.note.getRelations("shareJs")) { %>
+    <script src="api/notes/<%= rel.value %>/download" defer></script>
+    <% } %>
+
+    <% if (_prismCssRels.length > 0) { %>
+    <link href="api/notes/<%= _prismCssRels[0].value %>/download" rel="stylesheet">
+    <% } %>
+    <% if (_prismJsRels.length > 0) { %>
+    <script src="api/notes/<%= _prismJsRels[0].value %>/download" defer></script>
+    <% } %>
+    <% if (_mathjaxRels.length > 0) { %>
+    <% // KaTeX 自托管：在根笔记建立 katexCSS / katexJS 关系指向本地代码笔记，避免境外 CDN 请求 %>
+    <% const _katexCssRels = subRoot.note.getRelations("katexCSS"); %>
+    <% const _katexJsRels = subRoot.note.getRelations("katexJS"); %>
+    <% if (_katexCssRels.length > 0) { %>
+    <link rel="stylesheet" href="api/notes/<%= _katexCssRels[0].value %>/download">
+    <% } %>
+    <% for (const rel of _katexJsRels) { %>
+    <script defer src="api/notes/<%= rel.value %>/download"></script>
+    <% } %>
+    <script>
+      var _kaTeXOptions = {
+        delimiters: [
+          { left: "$$", right: "$$", display: true },
+          { left: "\\[", right: "\\]", display: true },
+          { left: "$", right: "$", display: false },
+          { left: "\\(", right: "\\)", display: false }
+        ],
+        strict: false
+      };
+      document.addEventListener("DOMContentLoaded", function () {
+        renderMathInElement(document.body, _kaTeXOptions);
+      });
+      window.addEventListener("pjax:done", function () {
+        var container = document.querySelector("main") || document.body;
+        renderMathInElement(container, _kaTeXOptions);
+      });
+    </script>
+    <% } %>
+    <% // Umami 统计：自托管（无外部请求）。设置站点标签 umamiId 启用；umamiSrc 可选，默认同域 /umami/script.js %>
+    <% const _umamiId = subRoot.note.getLabelValue("umamiId") || ""; %>
+    <% const _umamiSrc = subRoot.note.getLabelValue("umamiSrc") || "/umami/script.js"; %>
+    <% if (_umamiId) { %>
+    <script defer src="<%= _umamiSrc %>" data-website-id="<%= _umamiId %>"></script>
+    <% } %>
+</head>
+<body class="<%= _bodyClass %>">
+    <a href="#main-content" class="skip-link">跳到主要内容</a>
+    <div class="nav-progress" id="navProgress"></div>
+
+    <% if (_announcement) { %>
+    <div class="site-announcement" role="alert">
+        <span class="announcement-text"><%= _announcement %></span>
+    </div>
+    <% } %>
+
+    <%
+    // ── 按页按需计算 ──────────────────────────────────────────────────────
+    // 全站遍历已在公共块一次做完（allArticles + 分组索引）。
+    // 这里只做「便宜」的挑选与排序，不再重复遍历任何子树。
+
+    // 前后篇：由分组索引直接定位，无需再遍历
+    let prevNote = null;
+    let nextNote = null;
+    if (isPost) {
+        const section = sectionOfArticle.get(note.noteId);
+        if (section) {
+            const sectionArticles = articlesUnder(section).slice();
+            sectionArticles.sort((a, b) => {
+                const da = a.getLabelValue("date") || "";
+                const db = b.getLabelValue("date") || "";
+                return db.localeCompare(da);
+            });
+            const idx = sectionArticles.findIndex(n => n.noteId === note.noteId);
+            if (idx > 0) prevNote = sectionArticles[idx - 1];
+            if (idx >= 0 && idx < sectionArticles.length - 1) nextNote = sectionArticles[idx + 1];
+        }
+    }
+
+    // 相关阅读：按 #tag 交集打分（共用标签数降序，同分按日期新→旧），最多 5 篇
+    let relatedPosts = [];
+    if (isPost) {
+        const currentTags = new Set(note.getLabels("tag").map(t => t.value));
+        if (currentTags.size > 0) {
+            const scored = [];
+            for (const candidate of allArticles) {
+                if (candidate.noteId === note.noteId) continue;
+                const shared = [];
+                for (const t of candidate.getLabels("tag")) {
+                    if (currentTags.has(t.value) && shared.indexOf(t.value) === -1) shared.push(t.value);
+                }
+                if (shared.length === 0) continue;
+                scored.push({ article: candidate, shared: shared });
+            }
+            scored.sort((x, y) => {
+                if (y.shared.length !== x.shared.length) return y.shared.length - x.shared.length;
+                return (y.article.getLabelValue("date") || "").localeCompare(x.article.getLabelValue("date") || "");
+            });
+            relatedPosts = scored.slice(0, 5);
+        }
+    }
+
+    function formatDate(dateStr) {
+        if (!dateStr) return "";
+        var d = String(dateStr).substring(0, 10);
+        var parts = d.split("-");
+        return parseInt(parts[1], 10) + "月" + parseInt(parts[2], 10) + "日";
+    }
+    function formatDateFull(dateStr) {
+        if (!dateStr) return "";
+        var d = String(dateStr).substring(0, 10);
+        var parts = d.split("-");
+        return parts[0] + "年" + parseInt(parts[1], 10) + "月" + parseInt(parts[2], 10) + "日";
+    }
+    function dateIso(dateStr) {
+        return dateStr ? String(dateStr).substring(0, 10) : "";
+    }
+
+    function readingTime(htmlContent) {
+        const text = htmlContent.replace(/<[^>]+>/g, ' ');
+        const charCount = text.replace(/\s/g, '').length;
+        if (charCount < 1000) return charCount + " 字";
+        return (charCount / 1000).toFixed(1).replace(/\.0$/, '') + "k 字";
+    }
+
+    function renderIconSvg(iconClass) {
+        var svgs = {
+            "ph-github-logo": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>',
+            "ph-envelope-simple": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>',
+            "ph-rss-simple": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1"/></svg>',
+            "ph-link": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>',
+            "ph-play-circle": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8"/></svg>',
+            "ph-telegram-logo": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+            "ph-magnifying-glass": '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.35-4.35"/></svg>',
+        };
+        return svgs[iconClass] || '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>';
+    }
+    %>
+
+    <div class="page-layout">
+        <% if (isPost) { %>
+        <aside class="sidebar">
+            <a href="<%= homeUrl %>" class="brand-block">
+                <span class="brand-name-vertical"><%= subRoot.note.getLabelValue("siteName") || subRoot.note.title %></span>
+                <span class="brand-mark" aria-hidden="true"></span>
+            </a>
+        </aside>
+
+        <main class="article-wrapper" id="main-content">
+            <article class="article-container">
+                <header class="article-header">
+                    <h1 class="article-title"><%= note.title %></h1>
+                    <p class="article-meta">
+                        <span><%= note.getLabelValue("author") || _bloggerName || "" %></span>
+                        <% const _postDate = note.getLabelValue('date') || note.dateCreated; %>
+                        <time datetime="<%= dateIso(_postDate) %>"><%= formatDateFull(_postDate) %></time>
+                        <span><%= readingTime(content) %></span>
+                    </p>
+                </header>
+
+                <div class="article-content ck-content">
+                    <%- content %>
+                </div>
+
+                <footer class="article-footer">
+                    <% const tags = note.getLabels("tag"); %>
+                    <ul class="tags">
+                        <% for (const t of tags) { %>
+                        <li><a href="<%= categoryUrl %>?tag=<%= encodeURIComponent(t.value) %>" class="tag" data-no-pjax><%= t.value %></a></li>
+                        <% } %>
+                        <li><a href="<%= categoryUrl %>" class="tag tag-more">更多</a></li>
+                    </ul>
+
+                    <% if (prevNote || nextNote) { %>
+                    <nav class="post-nav" aria-label="文章导航">
+                        <% if (prevNote) { %>
+                        <p class="post-nav-prev">
+                            <a href="./<%= prevNote.shareId %>"><span class="post-nav-title">« <%= prevNote.title %></span></a>
+                        </p>
+                        <% } %>
+                        <% if (nextNote) { %>
+                        <p class="post-nav-next">
+                            <a href="./<%= nextNote.shareId %>"><span class="post-nav-title"><%= nextNote.title %> »</span></a>
+                        </p>
+                        <% } %>
+                    </nav>
+                    <% } %>
+                </footer>
+
+                <% if (relatedPosts.length > 0) { %>
+                <section class="related-posts" aria-label="相关阅读">
+                    <h2 class="related-title">相关阅读</h2>
+                    <ul class="related-list">
+                        <% for (const rp of relatedPosts) { %>
+                        <li class="related-item">
+                            <a class="related-link" href="./<%= rp.article.shareId %>">
+                                <span class="related-name"><%= rp.article.title %></span>
+                            </a>
+                            <span class="related-hint"><%= rp.shared.slice(0, 2).join(' · ') %></span>
+                        </li>
+                        <% } %>
+                    </ul>
+                </section>
+                <% } %>
+            </article>
+        </main>
+
+        <aside class="outline-sidebar" aria-label="文章目录" data-lenis-prevent>
+            <div class="outline-heading"></div>
+        </aside>
+
+        <button class="mobile-nav-btn" aria-label="导航菜单">
+            <span aria-hidden="true">&#9776;</span>
+        </button>
+        <button class="mobile-outline-btn" aria-label="文章大纲">
+            <span aria-hidden="true">&#167;</span>
+        </button>
+
+        <% } else { %>
+        <aside class="sidebar">
+            <header class="brand-area">
+                <h1 class="site-title">
+                    <a href="<%= homeUrl %>"><%= subRoot.note.getLabelValue("siteName") || subRoot.note.title %></a>
+                    <span class="brand-mark" aria-hidden="true"></span>
+                </h1>
+                <p class="bio"><%- _mottoHtml %></p>            </header>
+            <nav class="site-nav" aria-label="主导航">
+                <% for (const item of navItems) {
+                    const isActive = item.noteId === note.noteId || (item.title === '首页' && isHome); %>
+                <a href="./<%= item.shareId %>"<%= isActive ? ' class="active" aria-current="page"' : '' %>><%= item.title %></a>
+                <% } %>
+            </nav>
+            <address class="sidebar-footer">
+                <% for (const s of _socialLinks) { %>
+                <a href="<%= s.url %>" class="social-icon" target="_blank" rel="noopener" aria-label="<%= s.label %>">
+                    <%- renderIconSvg(s.icon) %>
+                </a>
+                <% } %>
+                <button class="social-icon search-toggle" aria-label="搜索" title="搜索">
+                    <%- renderIconSvg("ph-magnifying-glass") %>
+                </button>
+                <div class="search-dropdown" hidden>
+                    <input type="text" class="search-input" placeholder="搜索文章..." autocomplete="off">
+                    <ul class="search-results"></ul>
+                </div>
+            </address>
+        </aside>
+
+        <main class="content-stream" id="main-content">
+            <%
+            // about 与 default 共用同一套渲染：标题 + 笔记自身正文。
+            // default 是兜底分支 —— 未命中任何页面类型的笔记也能正常显示，
+            // 而不再是一张只有侧栏的空白页。
+            if (pageType === 'about' || pageType === 'default') { %>
+            <div class="page-content">
+                <h1 class="page-title"><%= note.title %></h1>
+                <div class="ck-content article-content">
+                    <%- content %>
+                </div>
+            </div>
+            <% } %>
+
+            <%
+            if (pageType === 'home') {
+                // 首页专用：发布站首页 = 全站文章列表（排除「关于」子树），
+                // 不依赖「分类」是否挂在「首页」下 —— 上游取「本页子孙」，
+                // 一旦把分类挪到容器根，首页就会只剩 1 篇（曾真实发生）。
+                const homeArticles = allArticles.filter((a) => !isUnderAbout(a.noteId)).slice();
+                homeArticles.sort((a, b) => {
+                    const da = a.getLabelValue("date") || "";
+                    const db = b.getLabelValue("date") || "";
+                    return db.localeCompare(da);
+                });
+                const homeYearGroups = {};
+                const homeYearOrder = [];
+                for (const hn of homeArticles) {
+                    const dateStr = hn.getLabelValue("date") || "";
+                    const year = dateStr.substring(0, 4);
+                    if (!homeYearGroups[year]) {
+                        homeYearGroups[year] = [];
+                        homeYearOrder.push(year);
+                    }
+                    homeYearGroups[year].push(hn);
+                }
+                if (homeYearOrder.length > 0) { %>
+            <% for (const year of homeYearOrder) { %>
+            <section class="year-group" aria-labelledby="year-<%= year %>">
+                <h2 class="year-label" id="year-<%= year %>"><%= year %></h2>
+                <ul class="post-list">
+                    <% for (const n of homeYearGroups[year]) { %>
+                    <li class="post-item">
+                        <a href="./<%= n.shareId %>" class="post-link">
+                            <span class="post-title"><%= n.title %></span>
+                            <time class="post-meta" datetime="<%= n.getLabelValue('date') %>"><%= formatDate(n.getLabelValue('date')) %></time>
+                        </a>
+                    </li>
+                    <% } %>
+                </ul>
+            </section>
+            <% } %>
+            <% } } %>
+
+            <%
+            // ── 分类页专用 ─────────────────────────────────────────────────
+            // 标签聚合与筛选列表只有分类页需要，故下沉到本分支内计算
+            // （原先在每次渲染都无条件算一遍，要遍历整棵分类子树）。
+            // 来源限定为「分类」笔记下的**子孙**文章，不用全站 allArticles：
+            // 未归类到分类树的文章（如直接挂在首页下的）不会出现在这里。
+            if (pageType === 'category') {
+                const tagMap = {};
+                const tagOrder = [];
+                for (const article of (categoryNote ? articlesUnder(categoryNote).slice() : [])) {
+                    for (const t of article.getLabels("tag")) {
+                        if (!tagMap[t.value]) {
+                            tagMap[t.value] = [];
+                            tagOrder.push(t.value);
+                        }
+                        tagMap[t.value].push(article);
+                    }
+                }
+                tagOrder.sort((a, b) => tagMap[b].length - tagMap[a].length);
+                if (tagOrder.length > 0) { %>
+            <div class="tag-index">
+                <ul class="taxonomy-cloud">
+                    <li><a href="<%= categoryUrl %>" class="taxonomy-tag taxonomy-all active" data-tag="">全部</a></li>
+                    <% for (const tagName of tagOrder) { %>
+                    <li><a href="<%= categoryUrl %>?tag=<%= encodeURIComponent(tagName) %>" class="taxonomy-tag" data-tag="<%= tagName %>"><%= tagName %><span class="taxonomy-count"><%= tagMap[tagName].length %></span></a></li>
+                    <% } %>
+                </ul>
+
+                <ul class="post-list" id="filtered-articles">
+                    <%
+                    // 去重：一个文章多个 tag 只渲染一次
+                    const seenArticleIds = new Set();
+                    const categoryArticles = [];
+                    for (const tagName of tagOrder) {
+                        for (const article of tagMap[tagName]) {
+                            if (!seenArticleIds.has(article.noteId)) {
+                                seenArticleIds.add(article.noteId);
+                                categoryArticles.push(article);
+                            }
+                        }
+                    }
+                    categoryArticles.sort((a, b) => {
+                        const da = a.getLabelValue("date") || "";
+                        const db = b.getLabelValue("date") || "";
+                        return db.localeCompare(da);
+                    });
+                    for (const article of categoryArticles) {
+                        const articleTags = article.getLabels("tag").map(t => t.value).join(" ");
+                    %>
+                    <li class="post-item" data-tags="<%= articleTags %>">
+                        <a href="./<%= article.shareId %>" class="post-link">
+                            <span class="post-title"><%= article.title %></span>
+                            <time class="post-meta" datetime="<%= article.getLabelValue('date') %>"><%= formatDateFull(article.getLabelValue('date')) %></time>
+                        </a>
+                    </li>
+                    <% } %>
+                </ul>
+            </div>
+
+            <script>
+            (function(){
+                var pills = document.querySelectorAll('.taxonomy-tag[data-tag]');
+                var allBtn = document.querySelector('.taxonomy-all');
+                var items = document.querySelectorAll('#filtered-articles .post-item');
+
+                function filter(tag) {
+                    pills.forEach(function(p){ p.classList.toggle('active', p.dataset.tag === tag); });
+                    allBtn.classList.toggle('active', !tag);
+                    items.forEach(function(i){
+                        i.style.display = (!tag || i.dataset.tags.split(' ').includes(tag)) ? '' : 'none';
+                    });
+                }
+
+                // 拦截标签点击：纯前端筛选，无刷新
+                var cloud = document.querySelector('.taxonomy-cloud');
+                if (cloud) {
+                    cloud.addEventListener('click', function(e) {
+                        var a = e.target.closest('a');
+                        if (!a || a.classList.contains('taxonomy-all')) return;
+                        e.preventDefault();
+                        var tag = a.dataset.tag;
+                        filter(tag);
+                        history.pushState({tag: tag}, '', '?tag=' + encodeURIComponent(tag));
+                    });
+                    // "全部"按钮
+                    var allLink = cloud.querySelector('.taxonomy-all');
+                    if (allLink) {
+                        allLink.addEventListener('click', function(e) {
+                            e.preventDefault();
+                            filter('');
+                            history.pushState({tag: ''}, '', location.pathname);
+                        });
+                    }
+                }
+
+                // 从 URL query 参数读取 tag（页面加载即生效，无时序问题）
+                var m = location.search.match(/[?&]tag=([^&]*)/);
+                if (m) {
+                    filter(decodeURIComponent(m[1]));
+                }
+            })();
+            </script>
+            <% } } %>
+        </main>
+        <% } %>
+    </div><!-- /.page-layout -->
+
+    <% if (isPost) { %>
+    <div class="mobile-overlay-backdrop" aria-hidden="true"></div>
+    <div class="mobile-nav-overlay" role="dialog" aria-label="导航菜单" aria-hidden="true">
+        <button class="overlay-close" aria-label="关闭导航">&times;</button>
+        <div class="overlay-brand"><%= subRoot.note.getLabelValue("siteName") || subRoot.note.title %></div>
+        <p class="overlay-bio"><%- _mottoHtml %></p>
+        <nav class="overlay-nav" aria-label="主导航">
+            <% for (const item of navItems) { %>
+            <a href="./<%= item.shareId %>"><%= item.title %></a>
+            <% } %>
+        </nav>
+    </div>
+    <div class="mobile-outline-overlay" role="dialog" aria-label="文章大纲" aria-hidden="true" data-lenis-prevent>
+        <button class="overlay-close" aria-label="关闭大纲">&times;</button>
+        <div class="outline-heading">目录</div>
+    </div>
+    <% } %>
+
+    <% if (isPost && _showComments && _envId && _twikooRels.length > 0) { %>
+    <section class="comments-section" id="comments">
+        <div id="tcomment"></div>
+    </section>
+    <script src="api/notes/<%= _twikooRels[0].value %>/download"></script>
+    <script>
+        window.addEventListener('DOMContentLoaded', function() {
+            if (typeof Twikoo !== 'undefined') {
+                Twikoo.init({ envId: "<%= _envId %>", el: '#tcomment' });
+            }
+        });
+    </script>
+    <% } %>
+
+    <footer class="site-footer">
+        <p class="site-footer-text">
+            &copy; <% if (_blogStartTime) { const startYear = _blogStartTime.substring(0,4); const curYear = new Date().getFullYear(); %>
+            <%= startYear === String(curYear) ? curYear : startYear + '-' + curYear %>
+            <% } else { %>
+            <%= new Date().getFullYear() %>
+            <% } %>
+            <%= _bloggerName ? _bloggerName : subRoot.note.title %>
+        </p>
+        <% if (_record) { %>
+        <p class="site-footer-record">
+            <% if (_recordLink) { %><a href="<%= _recordLink %>" target="_blank" rel="noopener"><% } %><%= _record %><% if (_recordLink) { %></a><% } %>
+            <% if (_securityRecord) { %>
+            <% if (_securityRecordLink) { %><a href="<%= _securityRecordLink %>" target="_blank" rel="noopener"><% } %><%= _securityRecord %><% if (_securityRecordLink) { %></a><% } %>
+            <% } %>
+        </p>
+        <% } %>
+    </footer>
+    <% if (_prismCssRels.length > 0 && _prismJsRels.length > 0) { %>
+    <script>
+    (function(){
+        var els = document.querySelectorAll('.article-content pre code[class*="language-"]');
+        for (var i = 0; i < els.length; i++) {
+            var el = els[i];
+            // 先处理 text-x-trilium-auto（自动检测无语言），再处理其他 text-x-xxx
+            el.className = el.className
+                .replace(/\blanguage-text-x-trilium-auto\b/g, 'language-none')
+                .replace(/\blanguage-text-x-([\w-]+)\b/g, 'language-$1')
+                .replace(/\blanguage-text-([\w-]+)\b/g, 'language-$1')
+                .replace(/\bhljs\b/g, '');
+            // 清除 hljs 生成的 span，还原纯文本给 Prism 重新高亮
+            el.textContent = el.textContent;
+        }
+    })();
+    </script>
+    <% } %>
+    <script>
+    (function() {
+        window._searchArticles = <%-
+            JSON.stringify(allArticles.map(function(a) {
+                var tags = a.getLabels("tag").map(function(t) { return t.value; });
+                return {
+                    title: a.title,
+                    url: './' + a.shareId,
+                    tags: tags.join(" "),
+                    summary: a.getLabelValue("summary") || ""
+                };
+            }))
+            .replace(/</g, '\\u003c')
+        %>;
+        // 事件委托：PJAX 交换 DOM 后仍生效
+        document.addEventListener('click', function(e) {
+            var toggle = e.target.closest('.search-toggle');
+            if (toggle) {
+                e.preventDefault();
+                var dropdown = toggle.parentElement.querySelector('.search-dropdown');
+                if (!dropdown) return;
+                var hidden = dropdown.hasAttribute('hidden');
+                dropdown.toggleAttribute('hidden');
+                if (hidden) dropdown.querySelector('.search-input').focus();
+                return;
+            }
+            // 点击搜索区域外关闭
+            if (!e.target.closest('.search-dropdown') && !e.target.closest('.search-toggle')) {
+                var open = document.querySelector('.search-dropdown:not([hidden])');
+                if (open) open.setAttribute('hidden', '');
+            }
+        });
+        document.addEventListener('input', function(e) {
+            var input = e.target.closest('.search-input');
+            if (!input) return;
+            var results = input.parentElement.querySelector('.search-results');
+            if (!results) return;
+            var q = input.value.trim().toLowerCase();
+            results.innerHTML = '';
+            if (!q) return;
+            var matches = (window._searchArticles || []).filter(function(a) {
+                return a.title.toLowerCase().indexOf(q) !== -1
+                    || a.tags.toLowerCase().indexOf(q) !== -1
+                    || a.summary.toLowerCase().indexOf(q) !== -1;
+            }).slice(0, 8);
+            if (matches.length === 0) {
+                results.innerHTML = '<li class="search-empty">无匹配结果</li>';
+                return;
+            }
+            matches.forEach(function(a) {
+                var li = document.createElement('li');
+                li.className = 'search-result-item';
+                var link = document.createElement('a');
+                link.href = a.url;
+                link.textContent = a.title;
+                link.target = '_blank';
+                link.rel = 'noopener noreferrer';
+                li.appendChild(link);
+                results.appendChild(li);
+            });
+        });
+    })();
+    </script>
+</body>
+</html>
+<% } %>
