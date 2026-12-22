@@ -48,9 +48,9 @@ label:githubToken = promoted,alias=GitHub Token,single,text
 
 | 常量 | 说明 |
 |---|---|
-| `TEMPLATE_NOTE_ID` | 渲染模板 `Wenxin-Theme.ejs` 的 noteId（当前 `8iWgg6amUrwm`） |
+| `TEMPLATE_NOTE_ID` | 渲染模板 `Wenxin-Theme.ejs` 代码笔记的 noteId（在 Trilium 中复制该笔记 ID 填入） |
 | `ROOT_NOTE_ID` | 留空则自动定位 `Wenxin-publisher` 容器 |
-| `OWNER` / `REPO` / `BRANCH` | GitHub 仓库与分支（当前 `doonly1/doonly1.github.io@main`） |
+| `OWNER` / `REPO` / `BRANCH` | GitHub 账号 / 仓库 / 分支（如 `username/username.github.io@main`） |
 | `PAGES_BASE` | Pages 根地址 |
 | `CUSTOM_DOMAIN` | 自定义域名，留空不启用；非空自动写仓库 `CNAME` 并改写绝对链接 |
 | `OLD_DOMAIN` | 模板里硬编码的旧域名，会被替换为当前站点地址 |
