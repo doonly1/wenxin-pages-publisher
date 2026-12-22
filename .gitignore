@@ -10,3 +10,6 @@ node_modules/
 
 # 配置里含密钥，切勿提交
 config.js
+
+# 本地 Agent 工作手册（含内部 noteId / 本机流程，不随仓库公开）
+AGENTS.md
